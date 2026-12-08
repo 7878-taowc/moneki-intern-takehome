@@ -1,0 +1,136 @@
+"""第一轮修掉的每个根因各一条回归测试。"""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from kbqa.cleaning import clean_rows
+from kbqa.index import build_index, content_key
+from kbqa.loader import SUPPORTED_SUFFIXES, load_knowledge_base
+from kbqa.tokenizer import tokenize
+from kbqa.tools import DataTools
+
+
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def test_loader_reads_txt_and_html(tmp_path):
+    kb = tmp_path / "kb"
+    _write(kb / "KB-901_alpha.md", "# 甲\n\n内容甲。")
+    _write(kb / "KB-902_beta.txt", "标题：乙\n\n内容乙。")
+    _write(kb / "KB-903_gamma.html", "<html><body><h1>丙</h1><p>内容丙。</p></body></html>")
+    _write(kb / "README.md", "说明文件，不是知识库文档。")
+
+    documents, _ = load_knowledge_base(kb)
+
+    assert {document.doc_id for document in documents} == {"KB-901", "KB-902", "KB-903"}
+
+
+def test_index_keeps_every_chunk(tmp_path):
+    kb = tmp_path / "kb"
+    sections = "\n\n".join("## 第%d节\n\n%s。" % (i, "内容" * 200) for i in range(1, 5))
+    _write(kb / "KB-910_long.md", "# 长文\n\n" + sections)
+
+    documents, _ = load_knowledge_base(kb)
+    from kbqa.chunker import chunk_documents
+
+    expected = len(chunk_documents(documents))
+    index = build_index(kb)
+
+    assert expected > len(documents)  # 一篇文档确实被切成了多块
+    assert len(index.chunks) == expected
+
+
+def test_content_key_tracks_knowledge_base_changes(tmp_path):
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    _write(first / "KB-920_x.md", "# 甲\n\n原文。")
+    _write(second / "KB-920_x.md", "# 甲\n\n改过的内容。")
+
+    assert content_key(first) != content_key(second)
+    assert content_key(first) != content_key(tmp_path / "missing")
+
+
+def test_health_kb_docs_counts_indexed_documents(client):
+    root = Path(__file__).resolve().parents[2]
+    kb = root / "knowledge_base"
+    expected = {
+        path.name.split("_")[0]
+        for path in kb.rglob("*")
+        if path.is_file()
+        and path.name.startswith("KB-")
+        and path.suffix.lower() in SUPPORTED_SUFFIXES
+    }
+
+    body = client.get("/api/health").json()
+
+    assert body["kb_docs"] == len(expected)
+
+
+def test_cleaning_keeps_multi_item_orders():
+    rows = [
+        {
+            "order_id": "A1", "date": "2026-06-01", "store_id": "S01",
+            "product_id": "P01", "qty": "2", "amount": "38.00", "payment": "微信",
+        },
+        {
+            "order_id": "A1", "date": "2026-06-01", "store_id": "s01",
+            "product_id": "P02", "qty": "1", "amount": "¥20.00", "payment": "微信",
+        },
+        {
+            "order_id": "A1", "date": "2026-06-01", "store_id": "S01",
+            "product_id": "P01", "qty": "2", "amount": "38.00", "payment": "微信",
+        },
+    ]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01", "P02"})
+
+    assert len(kept) == 2  # 两条不同商品行保留，完全重复的一条去掉
+    assert report.removed["6_duplicate_row"] == 1
+
+
+def test_summary_metrics_follow_kb001(tmp_path):
+    db = tmp_path / "clean.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        """
+        CREATE TABLE sales_clean (
+            order_id TEXT, date TEXT, store_id TEXT, product_id TEXT,
+            qty INTEGER, amount_cents INTEGER, payment TEXT, is_refund INTEGER
+        );
+        """
+    )
+    conn.executemany(
+        "INSERT INTO sales_clean VALUES (?,?,?,?,?,?,?,?)",
+        [
+            ("A1", "2026-06-01", "S01", "P01", 2, 3800, "微信", 0),
+            ("A1", "2026-06-01", "S01", "P02", 1, 2000, "微信", 0),
+            ("R1", "2026-06-02", "S01", "P01", 1, -500, "微信", 1),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    result = DataTools(db).query_metrics("2026-06-01", "2026-06-30")
+
+    assert result["net_revenue"] == 53.0
+    assert result["refund_amount"] == 5.0
+    assert result["orders"] == 1
+    assert result["aov"] == 53.0
+    assert result["qty"] == 2
+
+
+def test_chinese_query_finds_document(tmp_path):
+    kb = tmp_path / "kb"
+    _write(kb / "KB-930_refund.md", "# 退款政策\n\n外卖订单在订单送达后 24 小时内可以申请退款。")
+
+    index = build_index(kb)
+    weights = {token: 1.0 for token in tokenize("外卖订单多久内可以申请退款")}
+    scores = index.score_terms(weights)
+
+    assert scores, "中文问句一个片段都没命中"
+    best = max(scores, key=scores.get)
+    assert index.chunks[best].doc_id == "KB-930"
