@@ -1,0 +1,118 @@
+# 第一轮 DEBUG_LOG
+
+公开评测初始 **7.00 / 22.00**，修复后 **22.00 / 22.00**。
+下面按“先看到什么、怎么怀疑、怎么证实、改哪一行、怎么防止复发”记录 7 个根因。
+
+> 复现实验的统一做法：`starter` 下 `python -m kbqa.rebuild` 重建，起服务后跑
+> `python eval/run_eval.py --base-url http://127.0.0.1:8000 --questions eval/public_questions.jsonl`。
+> 修复前的红色证据是用 `git stash push -- kbqa .cache/index.json` 退回旧代码、
+> 再跑新增的回归测试得到的（测试文件本身不 stash）。
+
+---
+
+## 1. 知识库里的 `.txt` / `.html` 根本没被加载
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 初始评测 R03（Super Souper 营业时间，文档是 `.html`）与 R05（外卖退款时限，文档是 `.txt`）失败；重建日志里只有 25 篇文档。 |
+| 假设 | 先怀疑检索打分或元数据过滤把文件排掉了；但两题的金标文档格式恰好是 `.html`、`.txt`，于是改查“文件是否进入索引”。 |
+| 验证 | 初始重建输出：`索引完成：25 篇文档，25 个片段`。而 `knowledge_base/` 里实际有 35 个带 `KB-` 编号的文件。读 `load_knowledge_base()` 发现遍历时先按后缀白名单过滤，`.txt`/`.html` 在进入 `load_document()` 前就被跳过了。 |
+| 根因 | `starter/kbqa/loader.py:13`：`SUPPORTED_SUFFIXES = {".md", ".markdown"}`。`load_document()` 里其实已经写好了 txt 的 GBK/UTF-8 解码和 html 的可见正文解析，只是永远走不到。 |
+| 修复 | `e9b5072 fix(loader): 支持 .txt/.html 知识库文件`，白名单加入 `.txt`、`.html`、`.htm`。 |
+| 回归测试 | `tests/test_regressions.py::test_loader_reads_txt_and_html`。修复前：`assert {'KB-901'} == {'KB-901', 'KB-902', 'KB-903'}`，txt/html 两篇确实没读到。修复后通过。 |
+
+## 2. 索引缓存键与知识库内容无关，换库后一直复用旧索引
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 只修后缀白名单后，重建日志仍可能是旧的 25 篇；`starter/.cache/index.json` 是提交进仓库的，`load_index()` 命中缓存就不重建。 |
+| 假设 | 缓存键只算了三个版本号，没算知识库内容，所以“文档变了、键没变”。 |
+| 验证 | 构造两个内容不同的临时知识库，分别调用 `content_key()`，得到完全相同的结果：`8651fac326e2...`；同样的哈希也出现在初始重建日志的“缓存键”里。 |
+| 根因 | `starter/kbqa/index.py:23-27`：`content_key(kb_dir)` 的 `kb_dir` 参数没被使用，只哈希 `INDEX_VERSION|CHUNKER_VERSION|TOKENIZER_VERSION`。 |
+| 修复 | `1ab2af8 fix(index): 缓存键纳入知识库内容，并按片段去重`。把每个受支持文件相对路径和字节内容一起写入哈希，知识库一改缓存自动失效。 |
+| 回归测试 | `test_content_key_tracks_knowledge_base_changes`。修复前：两个不同目录返回同一个 `8651fac3...`，断言失败。修复后不同。 |
+
+## 3. 建索引时按 `doc_id` 去重，一篇文档只剩最后一个片段
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 初始重建输出 `25 篇文档，25 个片段`，文档数与片段数完全相同，明显不可能是切块后的结果。 |
+| 假设 | 切块器本身可能没切；但读 `chunk_documents()` 可见它会按标题/长度切多块，且注释明确“不丢尾巴”。 |
+| 验证 | 用一篇含 5 个章节的临时文档，`chunk_documents()` 得到 5 块，`build_index()` 后只剩 1 块（`KB-910#5`，恰好是最后一块）。 |
+| 根因 | `starter/kbqa/index.py:161`：`{chunk.doc_id: chunk for chunk in ...}` 用 `doc_id` 当字典键，后一块覆盖前一块。 |
+| 修复 | 同一提交 `1ab2af8`，改为按 `chunk.chunk_id` 去重；重建后为 35 篇文档、186 个片段。 |
+| 回归测试 | `test_index_keeps_every_chunk`。修复前：`assert 1 == 5`。修复后 `len(index.chunks) == len(chunk_documents(...))`。 |
+
+## 4. 中文分词只按空白切，整句变成一个词（检索最大的根因）
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 修完前三个问题后分数只到 16/22。剩余 R01/R04/R05/R13/R15 的 top-5 是**完全相同的一组文档**：`KB-001, KB-003, KB-062, KB-020, KB-021`，像是零命中后的兜底填充。R11 也漏掉了真正的金标 `KB-028`。 |
+| 假设 | 先怀疑 `retriever.py` 的兜底/元数据过滤写错；后来发现失败题目全是**不含空格的中文问句**，而通过的中文题要么含英文/空格，要么能靠别名表命中。于是转向分词。 |
+| 验证 | 直接调用 `tokenize()`：`tokenize("外卖订单多久内可以申请退款")` 返回 `['外卖订单多久内可以申请退款']`——整句一个 token；文档侧同样按空白切，问句和正文几乎不可能有相同 token，BM25 得分为空，只能走兜底。这正是“该搜到的文档搜不到”的直接原因。 |
+| 根因 | `starter/kbqa/tokenizer.py` 的 `tokenize()` 只有 `normalise(text).split()`。中文没有空格，等价于不分词。 |
+| 修复 | `d31d2a2 fix(tokenizer): 中文按二元组切词，英文数字整段切`。连续汉字切成相邻二元组（单字成段时保留单字），英文/数字整段保留；同时把 `TOKENIZER_VERSION` 升到 `tokenizer-3`，强制旧缓存失效。 |
+| 回归测试 | `test_chinese_query_finds_document`。修复前：`assert scores` 失败（`{}`，一个片段都没命中）。修复后中文问句能在索引里命中金标文档。 |
+
+## 5. `/api/health` 的 `kb_docs` 数的是目录文件数，不是入索引文档数
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 初始 `/api/health` 报 `kb_docs = 36`，重建日志却是 25 篇文档；评测 N01 失败。 |
+| 假设 | 数字应等于实际进入索引的文档数；36 比 35 多出来的应该是 `knowledge_base/README.md` 这类没有 KB 编号的文件。 |
+| 验证 | 数 `knowledge_base/` 下全部文件为 36 个；带 `KB-` 编号且格式受支持的文档为 35 篇。`load_knowledge_base()` 会跳过 README（日志有“跳过没有 KB 编号的文件：README.md”）。 |
+| 根因 | `starter/kbqa/service.py` 的 `health()` 使用 `sum(1 for path in kb_dir.rglob("*") if path.is_file())`，把说明文件也算成文档。 |
+| 修复 | `b0ebed2 fix(health): kb_docs 按实际入索引文档数统计`，改为 `len(self.index.docs_meta)`。没有用“排除 README 文件名”的写法——换一套知识库后文件名不可假设。 |
+| 回归测试 | `test_health_kb_docs_counts_indexed_documents`。修复前：`assert 36 == 32`（旧代码数全部文件；期望值由带 KB 编号的文件动态算出）。修复后：`35 == 35`。 |
+
+## 6. 清洗去重按 `order_id` 判重，误删同一订单的不同商品行
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 初始清洗台账 `6_duplicate_row = 429`、`kept_rows = 17839`；评测要求 `valid_sales_rows = 18168`，M01 等指标全部偏小。 |
+| 假设 | 429 条重复远多于“真实重复行”的量级；同一订单多商品在本数据里很常见，怀疑把合法多行订单当重复删了。 |
+| 验证 | 生成 3 行样例：同一 `order_id` 的两行不同 `product_id` + 一行完全重复。旧逻辑保留 1 行、删 2 行；期望保留 2 行、删 1 行。读代码可见 `key`（七个规范化字段）已经算出来了，却没用它判重。 |
+| 根因 | `starter/kbqa/cleaning.py:141-146`：`if order_id in seen / seen.add(order_id)`，丢弃了刚构造好的七字段 `key`。KB-001 §3.6 要求七个字段完全一致才算重复。 |
+| 修复 | `2507e00 fix(cleaning): 按七字段判重，保留合法多明细订单`。改为 `if key in seen / seen.add(key)`；重建后 `6_duplicate_row = 100`、`kept_rows = 18168`。 |
+| 回归测试 | `test_cleaning_keeps_multi_item_orders`。修复前：`assert len(kept) == 2` 失败（实际 1）。修复后通过。 |
+
+## 7. 汇总指标的 SQL 口径与 KB-001 §4 不一致
+
+| 项 | 内容 |
+|---|---|
+| 现象 | M01/M02/M03/M06 失败：净营业额、退款金额、订单数、客单价、销量都对不上。例如 M01 期望 `net_revenue 157717`、`refund 711`、`orders 4286`、`aov 36.8`、`qty 6572`。 |
+| 假设 | 清洗修好后数字仍不对，说明聚合口径有问题；对照同一文件里已正确的 `daily_metrics()` SQL 找差异。 |
+| 验证 | 旧 SQL 的四个偏差：`SUM(amount_cents)` 且 `is_refund = 0`（净营业额漏掉退款负数）；`refund_amount` 直接写死 `0`；`COUNT(*)` 数明细行而不是订单；`SUM(qty)` 只算销售行。用 3 行样例（销售 38+20、退款 -5）验证：旧结果 `net 58.0 / refund 0 / orders 3 / aov 19.33 / qty 3`，按 KB-001 应为 `net 53.0 / refund 5.0 / orders 1 / aov 53.0 / qty 2`。 |
+| 根因 | `starter/kbqa/tools.py` 的 `query_metrics()`：聚合 SQL 与 KB-001 §4 不符。 |
+| 修复 | `a663ffe fix(metrics): 净营业额/退款/订单数/销量按 KB-001 口径`。净营业额 = 销售行金额 + 退款行金额（退款为负）；退款金额 = 退款行绝对值之和；订单数 `COUNT(DISTINCT order_id)` 仅销售行；销量 = 销售 `qty` − 退款 `qty`；客单价 = 净营业额 ÷ 订单数。 |
+| 回归测试 | `test_summary_metrics_follow_kb001`。修复前：`assert result["net_revenue"] == 53.0` 失败（实际 58.0）。修复后全部字段通过。 |
+
+---
+
+## 修复前后对比
+
+| 阶段 | 公开评测 |
+|---|---|
+| 原始代码 | 7.00 / 22.00（M01–M03、M06、R01–R05、R08、R10、R11、R13、R15、N01 失败） |
+| 修完 loader/index（文档能进索引） | 16.00 / 22.00（剩 R01/R04/R05/R11/R13/R15） |
+| 修完 tokenizer + 其余 | **22.00 / 22.00** |
+
+重建产物：35 篇文档、186 个片段、清洗保留 18168 行（销售 18086 + 退款 82）。
+`starter/tests` 共 24 条测试全部通过。
+
+## 假设与取舍
+
+- **退款行的金额符号**：数据里退款行 `amount` 为负，因此净营业额直接对全部行求和；若换成退款为正数的数据，`is_refund=1` 的符号处理需要调整（目前以数据实际符号为准，并在 SQL 中显式区分销售/退款）。
+- **`kb_docs` 的定义**：按契约理解为“实际进入索引的文档数”，而不是目录文件数，避免 README 等说明文件干扰。
+- **缓存**：`.cache/index.json` 继续提交，方便干净环境直接起服务；由于缓存键包含知识库内容哈希，换库后即使不手动删除缓存也会自动重建。
+- **没有改动** `eval/`、`data/`、`knowledge_base/` 中的任何文件；修复中没有任何写死的答案、指标数字或文档内容。
+
+## AI 用法
+
+- 使用的工具：Trae 的 AI 编程助手（本对话），配合 `pytest`、`eval/run_eval.py` 和 `kbqa.rebuild` 做实验验证；Git 用来分阶段提交。
+- AI 帮上的地方：快速通读 loader/chunker/index/cleaning/tools 的调用链，生成针对性的探针脚本（如直接打印 `tokenize()` 结果、构造临时知识库对比缓存键），以及起草回归测试。
+- AI 给错的诊断：
+  1. 一开始把“搜不到”归因于 `retriever.py` 的兜底或元数据过滤，理由是失败题的 top-5 一模一样；实际打印分词结果后才发现是 `tokenize()` 根本没切中文。兜底只是零命中后的表象。
+  2. 对 `kb_docs` 曾建议“统计文件时排除 README.md”，这会把当前数据的文件名写死；换一套知识库就会错。最终采用 `len(index.docs_meta)`。
+  3. 对去重问题曾只盯着“重复行数量太大”，差点把阈值/采样逻辑当根因；实际是判重键用错，和阈值无关。
+- 我是怎么发现的：每条修复都用**独立于实现的回归测试**验证，并把代码 stash 回旧版本跑一遍确认测试确实为红（见各条的“修复前”输出），避免“测试跟着实现一起错”。

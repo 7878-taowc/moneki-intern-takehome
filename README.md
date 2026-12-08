@@ -1,5 +1,35 @@
 # Moneki.ai 全栈开发实习生（AI 产品）：实操小任务
 
+## 提交说明（第一轮）
+
+本次提交只改 `starter/`，没有修改 `eval/`、`data/`、`knowledge_base/` 里的任何文件。
+公开评测从 **7.00 / 22.00** 提升到 **22.00 / 22.00**，`starter/tests` 下 24 条测试全部通过。
+7 个根因的现象、验证、修复 commit 和回归测试见根目录 [DEBUG_LOG.md](DEBUG_LOG.md)。
+
+### 跑起来
+
+需要 Python 3.12+。终端 A，在仓库根目录：
+
+```bash
+cd starter
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m kbqa.rebuild
+.venv/bin/python -m uvicorn kbqa.server:app --host 127.0.0.1 --port 8000
+```
+
+`make setup` / `make rebuild` / `make run` 也可以，Makefile 默认使用 `starter/.venv/bin/python`。
+Windows 下把 `.venv/bin/python` 换成 `.venv\Scripts\python.exe`。
+
+终端 B，在仓库根目录：
+
+```bash
+python3 eval/run_eval.py --base-url http://127.0.0.1:8000 --questions eval/public_questions.jsonl
+```
+
+换一份 `data/` 与 `knowledge_base/` 时，先 `make rebuild`（或 `python -m kbqa.rebuild`）再起服务。
+检索索引的缓存键包含知识库文件内容哈希，知识库变化后旧缓存会自动失效，无需手动删缓存。
+
 ## 时间
 
 任务分两轮。
