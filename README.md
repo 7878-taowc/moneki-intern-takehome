@@ -3,7 +3,7 @@
 ## 提交说明（第一轮）
 
 本次提交只改 `starter/`，没有修改 `eval/`、`data/`、`knowledge_base/` 里的任何文件。
-公开评测从 **7.00 / 22.00** 提升到 **22.00 / 22.00**，`starter/tests` 下 25 条测试全部通过。
+公开评测从 **7.00 / 22.00** 提升到 **22.00 / 22.00**，`starter/tests` 下 27 条测试全部通过。
 7 个根因的现象、验证、修复 commit 和回归测试见根目录 [DEBUG_LOG.md](DEBUG_LOG.md)。
 
 ### 跑起来
@@ -29,6 +29,14 @@ python3 eval/run_eval.py --base-url http://127.0.0.1:8000 --questions eval/publi
 
 换一份 `data/` 与 `knowledge_base/` 时，先 `make rebuild`（或 `python -m kbqa.rebuild`）再起服务。
 检索索引的缓存键包含知识库文件内容哈希，知识库变化后旧缓存会自动失效，无需手动删缓存。
+
+
+
+注意：以上为修改的内容！！！
+
+
+
+
 
 ## 时间
 

@@ -310,9 +310,26 @@ class Retriever:
                     break
                 taken.add(position)
                 hits.append(self._hit(position, score, filtered, padded=True))
-            # 契约 §4 还要求“按相关性从高到低”：补齐之后整体再排一次。
-            # 每篇文档只占一格是挑片段的规则，不是排序的规则。
-            hits.sort(key=lambda hit: -hit.score)
+        if len(hits) < top_k:
+            # 元数据过滤（例如“旧版本已废止”）可能把候选池压到 top_k 以下。
+            # 契约 §4 只允许在“索引里的片段总数不足 top_k”时少给，所以最后
+            # 把被排除的片段按分数补进来；它们同样是 padded，问答链路不会拿来作答。
+            excluded_positions = [
+                position for position in range(len(self.index.chunks)) if position not in allowed
+            ]
+            excluded_scores = self.index.score_terms(self._weights(query), set(excluded_positions))
+            extras = sorted(
+                ((excluded_scores.get(position, 0.0), position) for position in excluded_positions),
+                key=lambda item: (-item[0], item[1]),
+            )
+            for score, position in extras:
+                if len(hits) >= top_k:
+                    break
+                taken.add(position)
+                hits.append(self._hit(position, score, filtered, padded=True))
+        # 契约 §4 还要求“按相关性从高到低”：补齐之后整体再排一次。
+        # 每篇文档只占一格是挑片段的规则，不是排序的规则。
+        hits.sort(key=lambda hit: -hit.score)
 
         return SearchResult(
             hits=hits,

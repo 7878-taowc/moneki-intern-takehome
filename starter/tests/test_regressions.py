@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date
 from pathlib import Path
 
 from kbqa.cleaning import clean_rows
 from kbqa.index import build_index, content_key
 from kbqa.loader import SUPPORTED_SUFFIXES, load_knowledge_base
+from kbqa.retriever import Retriever
 from kbqa.tokenizer import tokenize
 from kbqa.tools import DataTools
+
+#: `client` 夹具会把 Retriever.search 整个换掉，这个引用在收集阶段就抓好了真实实现。
+_REAL_SEARCH = Retriever.search
 
 
 def _write(path: Path, text: str) -> None:
@@ -134,6 +139,45 @@ def test_dates_must_be_yyyy_mm_dd(client):
         "/api/metrics/summary", params={"start": "2026-06-01", "end": "2026-06-30"}
     )
     assert ok.status_code == 200
+
+
+def test_cleaning_accepts_native_column_types():
+    """源库把 qty/order_id 导成数值、amount 导成 REAL 时也要能清洗。"""
+    rows = [
+        {
+            "order_id": 1001, "date": "2026-06-01", "store_id": "s01",
+            "product_id": "p01", "qty": 2, "amount": 38.0, "payment": "微信",
+        },
+    ]
+
+    kept, report = clean_rows(rows, {"S01"}, {"P01"})
+
+    assert report.kept_rows == 1
+    assert kept[0][0] == "1001"
+    assert kept[0][4] == 2
+    assert kept[0][5] == 3800
+
+
+def test_retrieve_fills_top_k_when_old_version_filtered(tmp_path):
+    """过滤掉已废止文档后候选池变小，也必须按契约给满 top_k 条。"""
+    kb = tmp_path / "kb"
+    _write(
+        kb / "KB-940_policy_v1.md",
+        "---\nstatus: 已废止\nsuperseded_by: KB-941\n---\n\n# 储值政策 v1\n\n旧版：单笔充值 500 送 50。",
+    )
+    _write(
+        kb / "KB-941_policy_v2.md",
+        "---\nstatus: 现行\neffective_from: 2026-07-01\n---\n\n# 储值政策 v2\n\n现行：单笔充值 500 送 80。",
+    )
+
+    index = build_index(kb)
+    retriever = Retriever(index, date(2026, 9, 1))
+    result = _REAL_SEARCH(retriever, "单笔充值 500 送多少", top_k=len(index.chunks))
+
+    assert len(index.chunks) == 2
+    assert len(result.hits) == len(index.chunks)
+    scores = [hit.score for hit in result.hits]
+    assert scores == sorted(scores, reverse=True)
 
 
 def test_chinese_query_finds_document(tmp_path):

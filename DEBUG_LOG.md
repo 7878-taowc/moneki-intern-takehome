@@ -102,6 +102,32 @@
 
 ---
 
+## 9. 清洗假定源库所有列都是字符串（换数据验证补修）
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 用一份自造的 `data/pos.db`（`qty` 存 INTEGER、`order_id` 存 INTEGER、`amount` 存 REAL）跑 `python -m kbqa.rebuild`，直接抛 `AttributeError: 'int' object has no attribute 'strip'`，重建中断、`var/clean.db` 都没生成。 |
+| 假设 | 现有 `data/pos.db` 把这些列导成 TEXT 才一直没暴露；清洗代码里的 `(value or "").strip()` 只在字符串上成立。 |
+| 验证 | 复现的报错栈指向 `cleaning.py` 的 `parse_qty()`；同样写法还出现在 `parse_date()`、`parse_amount()`、`normalise_id()` 以及 `clean_rows()` 里的 `order_id`/`payment`。再把维表编号改成小写/数值，`stores`、`products` 与清洗表的编号类型也会对不上。 |
+| 根因 | `starter/kbqa/cleaning.py`：规范化函数默认入参是 `str`，没有做类型归一；维表插入时也没按 KB-001 §2.1 规范化编号。 |
+| 修复 | `fix(cleaning): 兼容源库的数值列类型`，新增 `_text()` 统一转字符串；`build_clean_db()` 插入维表前也用 `normalise_id()` 规范化编号。 |
+| 回归测试 | `test_cleaning_accepts_native_column_types`。修复前：`AttributeError: 'float' object has no attribute 'translate'`。修复后：`kept_rows=1`、金额 `3800` 分。 |
+
+---
+
+## 10. 元数据过滤把候选池压到 `top_k` 以下（换库验证补修）
+
+| 项 | 内容 |
+|---|---|
+| 现象 | 自造了一个只有 5 个片段的知识库（其中 1 篇是被取代的旧版本），`POST /api/retrieve {"top_k": 5}` 只返回 4 条；`top_k` 等于片段总数时同样少一条。 |
+| 假设 | 契约 §4 只允许在“索引里的片段总数不足 `top_k`”时少给；这里片段总数够，说明过滤发生在取数之后。 |
+| 验证 | 读 `Retriever.search()`：`_eligible()` 会先把已废止文档从 `allowed` 里剔掉，补齐逻辑只在 `allowed` 内找片段，被排除的片段永远补不进来。真实知识库里恰好有 4 篇被取代的旧版本，所以 `top_k=186` 时只返回 182 条。 |
+| 根因 | `starter/kbqa/retriever.py` 的 `search()`：补齐只在过滤后的集合里做，没有兜底。 |
+| 修复 | `fix(retriever): 过滤后仍保证返回 top_k 条`，在原有补齐之后再加一层：从被排除的片段里按分数补满，标记为 `padded`（问答链路不用它作答），最后统一按分数降序。 |
+| 回归测试 | `test_retrieve_fills_top_k_when_old_version_filtered`。修复前：`assert 1 == 2`（只返回现行版本那 1 条）。修复后：2 条且分数降序。真实库 `top_k=186` → 186 条。 |
+
+---
+
 ## 第一轮自检记录
 
 修复完成后又做了三轮自检，确认没有遗漏：
@@ -109,6 +135,7 @@
 1. **调用链静态审查**：逐个读 4 个接口背后的 `server → service → retriever/index → cleaning/tools`，核对契约 §1–§5 的字段、排序、补足、空区间行为。
 2. **行为与边界验证**：起服务实测——无数据区间返回 0/`aov=null`；`start > end` 为空；门店筛选 `" s02 "` 与 `S02` 结果一致；`daily` 覆盖区间内每一天且与区间汇总完全对账（净额 63834600 分、订单 17839 一致）；`retrieve` 在 `top_k=1/5/20/100` 时都恰好返回 `top_k` 条且按分数降序；空/无意义 query 也能补足条数。发现并修掉了上面的第 8 个问题。
 3. **干净环境复现**：删除 `var/clean.db` 和已提交的 `.cache/index.json` 后重新 `python -m kbqa.rebuild`，产物与提交完全一致（35 篇文档、186 个片段、18168 行，缓存键不变），再跑官方评测仍为 22/22；`git diff origin/main -- eval data knowledge_base` 为空，`grep` 确认源码里没有写死题号/指标数字。
+4. **换数据/换知识库验证**：另造一份 `data/pos.db` 与 `knowledge_base/`（`qty`/`order_id` 为 INTEGER、`amount` 为 REAL，门店商品编号小写带空格，日期混用 `DD-MM-YYYY`，含多商品订单、完全重复行、退款行、坏日期、脏外键、GBK 编码的 `.txt`、带 `<script>` 的 `.html`、没有编号的 `README.md`、以及一对“旧版→现行”文档），把整个 `starter/` 复制到临时目录后用 `DATA_DIR`/`KB_DIR`/`VAR_DIR` 指过去重建并起服务：`kb_docs`、清洗台账、五个指标、`daily` 逐日数据、`top_k` 补足、中文/别名/HTML/GBK 检索、改文档后缓存键自动失效，全部与手工计算一致。这一轮发现并修掉了上面的第 9、10 个问题。
 
 ---
 
@@ -121,7 +148,7 @@
 | 修完 tokenizer + 其余 | **22.00 / 22.00** |
 
 重建产物：35 篇文档、186 个片段、清洗保留 18168 行（销售 18086 + 退款 82）。
-`starter/tests` 共 25 条测试全部通过。
+`starter/tests` 共 27 条测试全部通过。
 
 ## 假设与取舍
 
