@@ -123,6 +123,19 @@ def test_summary_metrics_follow_kb001(tmp_path):
     assert result["qty"] == 2
 
 
+def test_dates_must_be_yyyy_mm_dd(client):
+    for bad in ("20260601", "2026-W23-1", "2026-6-1", "2026-13-01"):
+        response = client.get(
+            "/api/metrics/summary", params={"start": bad, "end": "2026-09-01"}
+        )
+        assert response.status_code == 400, bad
+
+    ok = client.get(
+        "/api/metrics/summary", params={"start": "2026-06-01", "end": "2026-06-30"}
+    )
+    assert ok.status_code == 200
+
+
 def test_chinese_query_finds_document(tmp_path):
     kb = tmp_path / "kb"
     _write(kb / "KB-930_refund.md", "# 退款政策\n\n外卖订单在订单送达后 24 小时内可以申请退款。")
