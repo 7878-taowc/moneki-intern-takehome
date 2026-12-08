@@ -29,14 +29,25 @@ REMOVAL_REASONS = (
 )
 
 
+def _text(value: object) -> str:
+    """源库的列不一定是 TEXT：订单号、数量被导成数值时也要当字符串读。
+
+    sqlite3 会把 INTEGER/REAL 列原样交出来，对它们调 `.strip()` 会抛
+    AttributeError，整个重建就断了。
+    """
+    if value is None:
+        return ""
+    return (value if isinstance(value, str) else str(value)).strip()
+
+
 def normalise_id(value: Optional[str]) -> str:
     """KB-001 §2.1：去首尾空白并转大写。`s01`、`S01 `、` p06` 都是可恢复的写法。"""
-    return (value or "").strip().upper()
+    return _text(value).upper()
 
 
 def parse_date(value: Optional[str]) -> Optional[date]:
     """KB-001 §2.2：三种格式，`DD-MM-YYYY` 日在前。解析不了的返回 None。"""
-    text = (value or "").strip()
+    text = _text(value)
     if not text:
         return None
     for pattern, order in ((_ISO, "ymd"), (_SLASH, "ymd"), (_DAY_FIRST, "dmy")):
@@ -57,7 +68,7 @@ def parse_amount(value: Optional[str]) -> tuple[Optional[int], str]:
 
     KB-001 §2.3 与 §3.2：`¥38.00` 与 `38.00` 是同一个金额；空金额直接剔除，**不回填**。
     """
-    text = (value or "").translate(_CURRENCY)
+    text = _text(value).translate(_CURRENCY)
     if not text:
         return None, "empty"
     try:
@@ -69,7 +80,7 @@ def parse_amount(value: Optional[str]) -> tuple[Optional[int], str]:
 
 def parse_qty(value: Optional[str]) -> Optional[int]:
     """KB-001 §2.4：按整数解析。解析不了的按 0 处理，会被 §3.3 剔除。"""
-    text = (value or "").strip()
+    text = _text(value)
     if not text:
         return None
     try:
@@ -137,8 +148,8 @@ def clean_rows(
         if product_id not in product_ids:
             report.removed["5_product_not_in_products"] += 1
             continue
-        order_id = (row["order_id"] or "").strip()
-        payment = (row["payment"] or "").strip()
+        order_id = _text(row["order_id"])
+        payment = _text(row["payment"])
         key = (order_id, day.isoformat(), store_id, product_id, qty, cents, payment)
         # KB-001 §3.6：七个字段完全一致才算重复行；只按 order_id 判重会误删
         # 同一订单里的不同商品行（合法多行订单）。
@@ -174,17 +185,21 @@ def build_clean_db(source: Path, target: Path) -> CleaningReport:
         raise FileNotFoundError("找不到源数据库：%s" % source)
     src = open_readonly(source)
     try:
-        stores = [tuple(r) for r in src.execute("SELECT store_id, store_name, category, district FROM stores")]
+        stores = [
+            (normalise_id(r[0]), r[1], r[2], r[3])
+            for r in src.execute("SELECT store_id, store_name, category, district FROM stores")
+        ]
         products = [
-            tuple(r)
+            (normalise_id(r[0]), r[1], r[2], r[3])
             for r in src.execute(
                 "SELECT product_id, product_name, product_category, unit_price FROM products"
             )
         ]
+        # 维表编号也按 §2.1 规范化，清洗表里的 store_id/product_id 才能和它们对上。
         rows, report = clean_rows(
             src.execute("SELECT order_id, date, store_id, product_id, qty, amount, payment FROM sales"),
-            {normalise_id(s[0]) for s in stores},
-            {normalise_id(p[0]) for p in products},
+            {s[0] for s in stores},
+            {p[0] for p in products},
         )
     finally:
         src.close()
