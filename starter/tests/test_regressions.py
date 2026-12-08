@@ -180,6 +180,33 @@ def test_retrieve_fills_top_k_when_old_version_filtered(tmp_path):
     assert scores == sorted(scores, reverse=True)
 
 
+def test_version_mentioned_in_query_wins(tmp_path):
+    """问句点名“v1”时，已废止的 v1 才是答案，不能被时效过滤掉。"""
+    kb = tmp_path / "kb"
+    _write(
+        kb / "KB-950_policy_v1.md",
+        "---\ntitle: 储值政策 v1\nstatus: 已废止\nsuperseded_by: KB-951\n---\n\n"
+        "# 储值政策 v1\n\n单笔充值 500 元送 50 元。",
+    )
+    _write(
+        kb / "KB-951_policy_v2.md",
+        "---\ntitle: 储值政策 v2\nstatus: 现行\neffective_from: 2026-07-01\n---\n\n"
+        "# 储值政策 v2\n\n单笔充值 500 元送 80 元。",
+    )
+
+    index = build_index(kb)
+    retriever = Retriever(index, date(2026, 9, 1))
+
+    old = _REAL_SEARCH(retriever, "储值政策 v1 单笔充值 500 送多少", top_k=5)
+    assert old.hits[0].doc_id == "KB-950"
+    # 关键在 padded：问答链路不会拿 padded 的片段作答，v1 必须是真正被选中的。
+    assert {hit.doc_id: hit for hit in old.hits}["KB-950"].padded is False
+
+    now = _REAL_SEARCH(retriever, "现在单笔充值 500 送多少", top_k=5)
+    assert now.hits[0].doc_id == "KB-951"
+    assert {hit.doc_id: hit for hit in now.hits}["KB-951"].padded is False
+
+
 def test_chinese_query_finds_document(tmp_path):
     kb = tmp_path / "kb"
     _write(kb / "KB-930_refund.md", "# 退款政策\n\n外卖订单在订单送达后 24 小时内可以申请退款。")

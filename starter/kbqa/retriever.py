@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -27,6 +28,8 @@ DOC_PRIOR = 0.35
 ALIAS_DOC_PENALTY = 0.5
 #: 周报、纪要里的数字是人工估的，问数字的时候给它们降点权。
 ESTIMATE_DOC_PENALTY = 0.7
+#: 问句点名了版本（“v2 的储值政策送多少”）时，那个版本才是答案。
+VERSION_BOOST = 2.0
 #: top-k 里一篇文档最多占一格：多留几篇不同的文档，比同一篇留两段有用；
 #: 回答需要更多段落时另外按 doc_id 取。
 MAX_CHUNKS_PER_DOC = 1
@@ -192,8 +195,6 @@ class Retriever:
         return 1.6 if meta.get("superseded_by") else 0.8
 
     def _store_concepts(self, query: str) -> list[str]:
-        import re
-
         found = []
         for code in re.findall(r"\bs\d{2}\b", query.lower()):
             canonical = self.index.aliases.by_store_code(code)
@@ -241,10 +242,20 @@ class Retriever:
         if historical is None:
             # `/api/retrieve` 没有规划器，问句里的“旧口径/以前”只能在这里认。
             historical = wants_historical(query)
+        # 问句点名了版本（`v2`、`V3`）时，那个版本自己就是答案：既不能被
+        # “已被取代”过滤掉，也不该在打分时让位给现行版。
+        version_tokens = set(re.findall(r"\bv\d+\b", query.lower()))
+        versioned = {
+            doc_id
+            for doc_id, meta in self.index.docs_meta.items()
+            if any(token in (meta.get("title") or "").lower() for token in version_tokens)
+        }
         allowed: set[int] = set()
         filtered: list[dict] = []
         excluded: set[str] = set()
         for doc_id in self.index.docs_meta:
+            if doc_id in versioned:
+                continue
             reason = self._eligible(doc_id, as_of, store_id, historical)
             if reason:
                 excluded.add(doc_id)
@@ -265,14 +276,13 @@ class Retriever:
         for position, score in scores.items():
             doc_id = self.index.chunks[position].doc_id
             total = score + DOC_PRIOR * best_of_doc.get(doc_id, 0.0)
-            adjusted.append(
-                (
-                    total
-                    * self._multiplier(doc_id, as_of, store_id, year, window, numeric)
-                    * self._history_factor(doc_id, historical),
-                    position,
-                ),
+            total *= (
+                self._multiplier(doc_id, as_of, store_id, year, window, numeric)
+                * self._history_factor(doc_id, historical)
             )
+            if doc_id in versioned:
+                total *= VERSION_BOOST
+            adjusted.append((total, position))
         adjusted.sort(key=lambda item: (-item[0], item[1]))
 
         hits: list[Hit] = []
