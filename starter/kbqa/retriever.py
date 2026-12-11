@@ -11,6 +11,7 @@ from typing import Optional
 from .entities import wants_historical
 from .index import BM25Index, load_index
 from .sanitize import sanitize
+from .timeparse import parse_time
 from .tokenizer import content_tokens, tokenize
 
 ALIAS_WEIGHT = 0.6
@@ -238,7 +239,10 @@ class Retriever:
         numeric: bool = False,
         historical: Optional[bool] = None,
     ) -> SearchResult:
-        as_of = as_of or self.today
+        if as_of is None:
+            # 问“2026 年 5 月/今年 7 月那会儿”的规定时，要看当时生效的是哪一版：
+            # 把问句里的时间解析出来当判定时点，而不是一律按今天算。
+            as_of = parse_time(query, self.today).as_of or self.today
         if historical is None:
             # `/api/retrieve` 没有规划器，问句里的“旧口径/以前”只能在这里认。
             historical = wants_historical(query)
