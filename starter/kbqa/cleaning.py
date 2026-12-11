@@ -159,8 +159,10 @@ def clean_rows(
         seen.add(key)
         kept.append(key + (1 if cents < 0 else 0,))
     report.kept_rows = len(kept)
-    report.kept_refund_rows = sum(1 for row in kept if row[-1])
-    report.kept_sales_rows = report.kept_rows - report.kept_refund_rows
+    # KB-001 §4：销售行是 amount > 0，退款行是 amount < 0。金额为 0 的明细
+    # 既不是销售也不是退款，保留在清洗表里但不计入这两类。
+    report.kept_sales_rows = sum(1 for row in kept if row[5] > 0)
+    report.kept_refund_rows = sum(1 for row in kept if row[5] < 0)
     return kept, report
 
 
@@ -170,7 +172,9 @@ CREATE TABLE products (product_id TEXT PRIMARY KEY, product_name TEXT,
                        product_category TEXT, unit_price REAL);
 CREATE TABLE sales_clean (
     order_id TEXT, date TEXT, store_id TEXT, product_id TEXT,
-    qty INTEGER, amount_cents INTEGER, payment TEXT, is_refund INTEGER
+    qty INTEGER, amount_cents INTEGER, payment TEXT,
+    -- 负金额为 1，其余为 0；0 元明细既不是销售行也不是退款行，判类要看 amount_cents。
+    is_refund INTEGER
 );
 CREATE INDEX idx_clean_date ON sales_clean(date);
 CREATE INDEX idx_clean_store ON sales_clean(store_id);

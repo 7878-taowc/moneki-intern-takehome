@@ -70,7 +70,15 @@ class DataTools:
         return json.loads(row[0]) if row else {}
 
     def valid_sales_rows(self) -> int:
-        return int(self.conn.execute("SELECT COUNT(*) FROM sales_clean").fetchone()[0])
+        """契约 §1：按 KB-001 清洗后保留的“销售行 + 退款行”。
+
+        KB-001 §4 把销售行定义为 `amount > 0`、退款行定义为 `amount < 0`，
+        所以 `amount = 0` 的明细虽然保留在清洗表里，但不计入这个数。
+        """
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM sales_clean WHERE amount_cents <> 0"
+        ).fetchone()
+        return int(row[0])
 
     def stores(self) -> list[dict]:
         return [dict(r) for r in self.conn.execute("SELECT * FROM stores ORDER BY store_id")]
@@ -87,14 +95,18 @@ class DataTools:
     def query_metrics(self, start: str, end: str, store_id=None, product_id=None) -> dict:
         """营业额、退款、订单数、客单价、销量，口径见 KB-001 §4。"""
         where, params = self._where(start, end, store_id, product_id)
-        # 净营业额 = 销售行金额 + 退款行金额（退款行金额本身为负）；
-        # 退款金额 = 退款行金额绝对值；订单数只数销售行；销量 = 销售 qty - 退款 qty。
+        # KB-001 §4：销售行 = amount > 0，退款行 = amount < 0。金额为 0 的明细
+        # 两边都不算——不能计订单、不能计销量，否则只有 0 元明细的日期会被
+        # 算成“有订单”，客单价变成 0 而不是 null。
+        # 净营业额 = 销售行金额 + 退款行金额（退款为负）；
+        # 退款金额 = 退款行金额绝对值；订单数只数销售行；销量 = 销售 qty − 退款 qty。
         row = self.conn.execute(
             """
-            SELECT COALESCE(SUM(CASE WHEN is_refund=0 THEN amount_cents ELSE 0 END), 0),
-                   COALESCE(SUM(CASE WHEN is_refund=1 THEN amount_cents ELSE 0 END), 0),
-                   COUNT(DISTINCT CASE WHEN is_refund=0 THEN order_id END),
-                   COALESCE(SUM(CASE WHEN is_refund=0 THEN qty ELSE -qty END), 0)
+            SELECT COALESCE(SUM(CASE WHEN amount_cents > 0 THEN amount_cents ELSE 0 END), 0),
+                   COALESCE(SUM(CASE WHEN amount_cents < 0 THEN amount_cents ELSE 0 END), 0),
+                   COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN order_id END),
+                   COALESCE(SUM(CASE WHEN amount_cents > 0 THEN qty
+                                     WHEN amount_cents < 0 THEN -qty ELSE 0 END), 0)
             FROM sales_clean WHERE %s
             """
             % where,
@@ -127,7 +139,7 @@ class DataTools:
             """
             SELECT date,
                    COALESCE(SUM(amount_cents), 0),
-                   COUNT(DISTINCT CASE WHEN is_refund=0 THEN order_id END)
+                   COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN order_id END)
             FROM sales_clean WHERE %s GROUP BY date
             """
             % where,
@@ -157,9 +169,10 @@ class DataTools:
         rows = self.conn.execute(
             """
             SELECT payment,
-                   COUNT(DISTINCT CASE WHEN is_refund=0 THEN order_id END),
+                   COUNT(DISTINCT CASE WHEN amount_cents > 0 THEN order_id END),
                    COALESCE(SUM(amount_cents), 0),
-                   COALESCE(SUM(CASE WHEN is_refund=0 THEN qty ELSE -qty END), 0)
+                   COALESCE(SUM(CASE WHEN amount_cents > 0 THEN qty
+                                     WHEN amount_cents < 0 THEN -qty ELSE 0 END), 0)
             FROM sales_clean WHERE %s GROUP BY payment
             """
             % where,
@@ -192,8 +205,9 @@ class DataTools:
             """
             SELECT s.product_id, p.product_name, p.product_category,
                    COALESCE(SUM(s.amount_cents), 0),
-                   COUNT(DISTINCT CASE WHEN s.is_refund=0 THEN s.order_id END),
-                   COALESCE(SUM(CASE WHEN s.is_refund=0 THEN s.qty ELSE -s.qty END), 0)
+                   COUNT(DISTINCT CASE WHEN s.amount_cents > 0 THEN s.order_id END),
+                   COALESCE(SUM(CASE WHEN s.amount_cents > 0 THEN s.qty
+                                     WHEN s.amount_cents < 0 THEN -s.qty ELSE 0 END), 0)
             FROM sales_clean s LEFT JOIN products p ON p.product_id = s.product_id
             WHERE %s GROUP BY s.product_id ORDER BY 4 DESC
             """
@@ -260,7 +274,7 @@ class DataTools:
 
     def first_sale_date(self, product_id: str) -> Optional[str]:
         row = self.conn.execute(
-            "SELECT MIN(date) FROM sales_clean WHERE product_id = ? AND is_refund = 0",
+            "SELECT MIN(date) FROM sales_clean WHERE product_id = ? AND amount_cents > 0",
             (product_id.strip().upper(),),
         ).fetchone()
         return row[0] if row and row[0] else None
@@ -279,7 +293,7 @@ class DataTools:
         rows = self.conn.execute(
             """
             SELECT date, amount_cents, qty, store_id FROM sales_clean
-            WHERE product_id = ? AND is_refund = 0 AND qty > 0 AND date >= ? AND date <= ?%s
+            WHERE product_id = ? AND amount_cents > 0 AND qty > 0 AND date >= ? AND date <= ?%s
             ORDER BY date
             """
             % clause,
